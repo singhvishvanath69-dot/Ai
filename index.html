@@ -1,0 +1,215 @@
+<!DOCTYPE html>
+<html lang="hi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>सवाल-जवाब</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; font-family: system-ui, "Noto Sans Devanagari", sans-serif; background: #0f172a; color: #e2e8f0; }
+  h1 { font-size: 20px; margin: 0; }
+  button { padding: 11px 16px; border: 0; border-radius: 10px; cursor: pointer; background: #3b82f6; color: #fff; font: inherit; font-weight: 600; }
+  button.ghost { background: #334155; padding: 7px 12px; font-size: 13px; }
+  .google { background: #fff; color: #1f2937; padding: 12px 20px; }
+  input { flex: 1; min-width: 0; padding: 12px; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: inherit; font: inherit; }
+  .center { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 20px; text-align: center; }
+  .meta { font-size: 13px; color: #94a3b8; }
+  .err { color: #f87171; font-size: 14px; min-height: 18px; }
+  #app { height: 100%; display: flex; flex-direction: column; max-width: 720px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 12px 16px; background: #1e293b; }
+  header small { display: block; color: #94a3b8; font-size: 12px; }
+  .chat { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding: 14px; }
+  .msg { max-width: 85%; padding: 10px 12px; border-radius: 12px; white-space: pre-wrap; word-break: break-word; line-height: 1.5; }
+  .msg small { display: block; margin-top: 6px; font-size: 11px; opacity: .6; }
+  .msg.user { align-self: flex-end; background: #3b82f6; }
+  .msg.bot { align-self: flex-start; background: #334155; }
+  form { display: flex; gap: 8px; padding: 10px 14px calc(10px + env(safe-area-inset-bottom)); background: #1e293b; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- लॉगिन -->
+<div id="loginView" class="center">
+  <h1>सवाल-जवाब</h1>
+  <p class="meta">सवाल पूछने के लिए Google से लॉगिन करें</p>
+  <button id="gLogin" class="google">Google से लॉगिन करें</button>
+  <p id="err" class="err"></p>
+</div>
+
+<!-- चैट -->
+<div id="app" hidden>
+  <header>
+    <div><h1>सवाल-जवाब</h1><small id="who"></small></div>
+    <button id="logout" class="ghost">लॉगआउट</button>
+  </header>
+  <div id="chat" class="chat"></div>
+  <form id="askForm">
+    <input id="q" placeholder="अपना सवाल लिखें..." autocomplete="off">
+    <button id="sendBtn">भेजें</button>
+  </form>
+</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
+import {
+  getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, signOut, onAuthStateChanged
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
+import {
+  getFirestore, collection, addDoc, onSnapshot, serverTimestamp
+} from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
+
+// ---------- कॉन्फ़िग ----------
+const firebaseConfig = {
+  apiKey: "AIzaSyCS14MlIHUrA1Swhb_423unD7jUXUwOc60",
+  authDomain: "dd-app-7861e.firebaseapp.com",
+  projectId: "dd-app-7861e",
+  storageBucket: "dd-app-7861e.firebasestorage.app",
+  messagingSenderId: "423047873102",
+  appId: "1:423047873102:web:4504a6dec1e2e0801d391f"
+};
+
+// कितनी समानता पर सेव जवाब दिया जाए (0 से 1)
+const THRESHOLD = 0.55;
+
+// आपका अपना लोकल AI (Ollama). जवाब न मिलने पर ही पूछा जाएगा. चालू करने के लिए enabled: true करें.
+const LOCAL_AI = { enabled: false, url: "http://localhost:11434/api/generate", model: "llama3" };
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const $ = (id) => document.getElementById(id);
+
+// ---------- मिलान (हिंदी + अंग्रेज़ी) ----------
+function normalize(t) {
+  return (t || "").toLowerCase().replace(/[।?!.,;:'"()\-_\/\\|]/g, " ").replace(/\s+/g, " ").trim();
+}
+function grams(s, n = 3) {
+  const p = ` ${s} `, set = new Set();
+  for (let i = 0; i <= p.length - n; i++) set.add(p.slice(i, i + n));
+  return set;
+}
+function dice(a, b) {
+  if (!a.size || !b.size) return 0;
+  let c = 0; for (const x of a) if (b.has(x)) c++;
+  return (2 * c) / (a.size + b.size);
+}
+function tokenScore(a, b) {
+  const A = new Set(a.split(" ")), B = new Set(b.split(" "));
+  let c = 0; for (const x of A) if (B.has(x)) c++;
+  return c / Math.max(A.size, B.size);
+}
+function similarity(q1, q2) {
+  const a = normalize(q1), b = normalize(q2);
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  return 0.6 * dice(grams(a), grams(b)) + 0.4 * tokenScore(a, b);
+}
+function findBest(question, list) {
+  let best = null, bestScore = 0;
+  for (const item of list) {
+    const s = similarity(question, item.question);
+    if (s > bestScore) { bestScore = s; best = item; }
+  }
+  return best && bestScore >= THRESHOLD ? { match: best, score: bestScore } : { match: null, score: bestScore };
+}
+
+// ---------- लॉगिन ----------
+$("gLogin").onclick = async () => {
+  $("err").textContent = "";
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: "select_account" });
+  try {
+    await signInWithPopup(auth, provider);
+  } catch (e) {
+    if (e.code === "auth/popup-blocked" || e.code === "auth/operation-not-supported-in-this-environment") {
+      signInWithRedirect(auth, provider);
+    } else if (e.code !== "auth/popup-closed-by-user" && e.code !== "auth/cancelled-popup-request") {
+      $("err").textContent = "लॉगिन नहीं हुआ: " + (e.code || e.message);
+    }
+  }
+};
+$("logout").onclick = () => signOut(auth);
+
+let qaList = [];
+let unsub = null;
+let currentUser = null;
+
+onAuthStateChanged(auth, (user) => {
+  if (unsub) { unsub(); unsub = null; }
+  currentUser = user;
+  if (!user) {
+    $("loginView").hidden = false; $("app").hidden = true;
+    $("chat").innerHTML = "";
+    qaList = [];
+    return;
+  }
+  $("loginView").hidden = true; $("app").hidden = false;
+  $("who").textContent = user.displayName || user.email;
+  addMsg("नमस्ते! अपना सवाल पूछिए।", "bot");
+  unsub = onSnapshot(collection(db, "qa"), (s) => {
+    qaList = s.docs.map((d) => ({ id: d.id, ...d.data() }));
+  }, () => addMsg("सवालों की सूची लोड नहीं हो सकी।", "bot"));
+});
+
+// ---------- चैट ----------
+function addMsg(text, who, note) {
+  const div = document.createElement("div");
+  div.className = "msg " + who;
+  div.textContent = text;
+  if (note) { const s = document.createElement("small"); s.textContent = note; div.appendChild(s); }
+  $("chat").appendChild(div);
+  $("chat").scrollTop = $("chat").scrollHeight;
+  return div;
+}
+
+async function askLocalAI(q) {
+  const r = await fetch(LOCAL_AI.url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ model: LOCAL_AI.model, prompt: q, stream: false })
+  });
+  const j = await r.json();
+  return j.response;
+}
+
+$("askForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const q = $("q").value.trim();
+  if (!q || !currentUser) return;
+  $("q").value = "";
+  addMsg(q, "user");
+
+  const { match, score } = findBest(q, qaList);
+  if (match) {
+    addMsg(match.answer, "bot", `सेव किया हुआ जवाब (समानता ${(score * 100).toFixed(0)}%)`);
+    return;
+  }
+
+  if (LOCAL_AI.enabled) {
+    const wait = addMsg("सोच रहा हूँ...", "bot");
+    try {
+      const ans = await askLocalAI(q);
+      wait.remove();
+      addMsg(ans, "bot", "लोकल AI का जवाब");
+      return;
+    } catch (err) { wait.remove(); }
+  }
+
+  // जवाब नहीं मिला: एडमिन के लिए सवाल दर्ज करें
+  try {
+    await addDoc(collection(db, "unanswered"), {
+      question: q.slice(0, 500),
+      userEmail: currentUser.email || "",
+      userName: currentUser.displayName || "",
+      createdAt: serverTimestamp()
+    });
+    addMsg("इस सवाल का जवाब अभी उपलब्ध नहीं है। आपका सवाल एडमिन को भेज दिया गया है।", "bot");
+  } catch (err) {
+    addMsg("इस सवाल का जवाब अभी उपलब्ध नहीं है।", "bot");
+  }
+});
+</script>
+</body>
+</html>
